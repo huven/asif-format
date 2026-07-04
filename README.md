@@ -125,7 +125,10 @@ This matches the bitmap chunk size exactly.
 Observed behavior in sample images:
 
 - Writes to bitmap-backed chunks set the corresponding 2-bit sector state to `01`; a bitmap byte becomes `0x55` when all four packed sector states are `01`.
+- Partial `DKIOCUNMAP` of a previously initialized data chunk sets the corresponding 2-bit sector state to `10`; a bitmap byte becomes `0xAA` when all four packed sector states are `10`.
 - A write at sector 2048 changed the bitmap byte at offset `0x200` (since `2048 / 4 = 0x200`). Sector 2047 mapped to `0x1ff`.
+- In a test image with 1 MiB chunks and 512-byte sectors, writing one full data chunk and then issuing `DKIOCUNMAP` for bytes `262144..<524288` converted the data chunk entry from initialized (`01`) to partial (`11`). The referenced bitmap chunk contained runs of 512 sectors `01`, 512 sectors `10`, and 1024 sectors `01`.
+- Reads through Apple's disk image stack returned zeroes for the bitmap sectors marked `10`, even though the referenced physical data chunk still contained the old written bytes. This indicates that bitmap state `10` is metadata-level unmapped/sparse state, not an instruction to read backing data.
 
 Byte layout (one byte = 4 sectors):
 
@@ -148,10 +151,10 @@ state = (bitmap byte >> bit pair) & 0x3
 |------|---------|---------------------------------------------------|
 | 00   | State 0 | Observed in untouched sectors.                    |
 | 01   | State 1 | Observed where sectors have data written.         |
-| 10   | State 2 | Not observed yet.                                 |
-| 11   | State 3 | Not observed yet.                                 |
+| 10   | State 2 | Observed after partial `DKIOCUNMAP`; sectors read as sparse zeroes. |
+| 11   | State 3 | Not observed as a valid sector state; Apple's parser reports "bitmap flag value invalid". |
 
-Sectors marked 00 should be treated as sparse (returning all zeros on read). Bitmap states 10 and 11 should be treated as unsupported until characterized.
+Sectors marked `00` or `10` should be treated as sparse (returning all zeros on read). Sectors marked `01` should be read from the referenced physical data chunk. State `11` should be treated as invalid/unsupported in a bitmap; Apple's parser reports "bitmap flag value invalid" for this state.
 
 ## Implementation notes
 
@@ -159,7 +162,7 @@ Some states are unknown / not yet observed:
 
 - `Data chunk status` = `00` with physical chunk index > `0`
 - `Data chunk status` = `10` with physical chunk index > `0`
-- `Data chunk status` = `11` with unsupported bitmap state
+- `Data chunk status` = `11` with bitmap sector state `11`
 
 Until these states have been characterized, readers should treat them as unsupported rather than returning guessed data.
 
@@ -169,7 +172,7 @@ Suggested read behavior for known states:
 
 - `Data chunk status` = `00` and physical chunk index = `0`: return all zeros for sectors in the data chunk
 - `Data chunk status` = `10` and physical chunk index = `0`: return all zeros for sectors in the data chunk
-- `Data chunk status` = `11`: consult the corresponding sector status in the bitmap chunk; return all zeros for uninitialized sectors (`00`), read physical chunk for initialized sectors (`01`).
+- `Data chunk status` = `11`: consult the corresponding sector status in the bitmap chunk; return all zeros for uninitialized sectors (`00`) and unmapped sectors (`10`), read physical chunk for initialized sectors (`01`), and reject bitmap state `11`.
 - `Data chunk status` = `01`: read physical chunk
 
 ### Writers
@@ -179,6 +182,8 @@ Suggested data chunk state after completing a write operation:
 - If some, but not all, sectors in the data chunk are initialized: set `Data chunk status` = `11`, set the physical chunk index to the data chunk, and update the corresponding sector status in the bitmap chunk.
 - If all sectors in the data chunk are initialized: set `Data chunk status` = `01` and set the physical chunk index to the data chunk. The corresponding bitmap range does not need to be updated for sector validity.
 - If the data chunk is unmapped/discarded: set `Data chunk status` = `10` and physical chunk index = `0`. Previously referenced physical data may remain present in the file but unreferenced.
+- If only part of a data chunk is unmapped/discarded: set `Data chunk status` = `11`, keep or allocate a physical data chunk and bitmap chunk as needed, and mark the discarded sectors in the bitmap as `10`.
+- Writes to sectors in a partial data chunk should mark the written sectors as `01`. Existing `10` sectors outside the written range should remain `10`. If a later write initializes every sector and changes the data chunk status to `01`, the bitmap range is no longer used for that data chunk.
 
 Writers should preserve bits 61-55 (Reserved) when updating existing entries and set them to zero when creating new entries.
 
