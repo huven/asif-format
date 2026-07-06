@@ -109,6 +109,7 @@ Physical chunk index = entry & 0x007FFFFFFFFFFFFF
 - Unmapped data chunks have `Data chunk status` = `10` and physical chunk index = `0`; this was observed after `DKIOCUNMAP` and reads as sparse zeroes.
 - Bitmap chunk entries are not data chunk entries; they have been observed with high bits clear while still pointing to an allocated bitmap chunk.
 - A chunk-group containing no partially initialized (`Data chunk status` = `11`) data chunks does not need an allocated bitmap chunk; after writing one complete data chunk to an otherwise empty image, the bitmap chunk entry remained `0`.
+- Images created from a folder by `diskutil image create ... from --format ASIF` have been observed with a payload size that is not a multiple of the chunk size. In one image with 1 MiB chunks and 512-byte sectors, the header `sector count` was `8268` sectors (`4 * 2048 + 76`), so the logical disk ended 76 sectors into a data chunk rather than being rounded up to the next chunk boundary. The backing payload also ended 76 sectors into its final physical chunk. The final logical data chunk referenced this truncated physical chunk with a partial data-chunk entry. Within the 76 logical sectors in that chunk, observed bitmap states were initialized (`01`) for sectors 0-33 and 40-75, and sparse (`00`) for sectors 34-39. Bitmap states beyond the header `sector count` should not be used to extend the logical disk; they are outside the image's logical size.
 
 ## Bitmap Chunk
 
@@ -175,6 +176,10 @@ Suggested read behavior for known states:
 - `Data chunk status` = `11`: consult the corresponding sector status in the bitmap chunk; return all zeros for uninitialized sectors (`00`) and unmapped sectors (`10`), read physical chunk for initialized sectors (`01`), and reject bitmap state `11`.
 - `Data chunk status` = `01`: read physical chunk
 
+Readers should use the header `sector count` as the exact logical disk size. Observed images may end partway through a data chunk; readers should not round the logical size up to the next chunk boundary.
+
+Readers should not reject an image solely because the backing ASIF payload size is not a multiple of the chunk size. Bound guest-visible disk data requests by the header `sector count` first, then consult the bitmap for sectors in partial data chunks that are still within that logical range. Sectors marked sparse (`00` or `10`) should read as zeroes. Sectors marked initialized (`01`) must be readable from the referenced physical chunk; if the physical byte range is beyond the backing payload, treat the image as invalid or unsupported.
+
 ### Writers
 
 Suggested data chunk state after completing a write operation:
@@ -186,6 +191,10 @@ Suggested data chunk state after completing a write operation:
 - Writes to sectors in a partial data chunk should mark the written sectors as `01`. Existing `10` sectors outside the written range should remain `10`. If a later write initializes every sector and changes the data chunk status to `01`, the bitmap range is no longer used for that data chunk.
 
 Writers should preserve bits 61-55 (Reserved) when updating existing entries and set them to zero when creating new entries.
+
+Logical growth is sector-based, not chunk-based. Writers may increase the header `sector count` to a value that ends partway through a data chunk, and may append only a partial physical chunk when doing so. A writer may choose to grow in full chunks for implementation convenience. If the backing payload already ends with a partial physical chunk referenced by a logical data chunk, that physical chunk index must not be reused for a different logical chunk. A writer may continue writing the same logical chunk into that physical chunk, or it may leave sectors sparse/uninitialized through bitmap states `00` or `10` and start an unrelated physical chunk at the next chunk boundary.
+
+When a writer does need to append a new physical chunk that is not a continuation of the truncated trailing physical chunk's logical data chunk, it should choose the next physical chunk index as `ceil(payload size / chunk size)`, not `floor(payload size / chunk size)`. This avoids reusing a truncated final physical chunk as if it were free space for an unrelated logical chunk.
 
 ## Metadata
 
