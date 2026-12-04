@@ -110,6 +110,7 @@ Physical chunk index = entry & 0x007FFFFFFFFFFFFF
 - Bitmap chunk entries are not data chunk entries; they have been observed with high bits clear while still pointing to an allocated bitmap chunk.
 - A chunk-group containing no partially initialized (`Data chunk status` = `11`) data chunks does not need an allocated bitmap chunk; after writing one complete data chunk to an otherwise empty image, the bitmap chunk entry remained `0`.
 - Images created from a folder by `diskutil image create ... from --format ASIF` have been observed with a payload size that is not a multiple of the chunk size. In one image with 1 MiB chunks and 512-byte sectors, the header `sector count` was `8268` sectors (`4 * 2048 + 76`), so the logical disk ended 76 sectors into a data chunk rather than being rounded up to the next chunk boundary. The backing payload also ended 76 sectors into its final physical chunk. The final logical data chunk referenced this truncated physical chunk with a partial data-chunk entry. Within the 76 logical sectors in that chunk, observed bitmap states were initialized (`01`) for sectors 0-33 and 40-75, and sparse (`00`) for sectors 34-39. Bitmap states beyond the header `sector count` should not be used to extend the logical disk; they are outside the image's logical size.
+- When all 76 guest-visible sectors of that truncated final data chunk were written through Apple's disk image stack, the backing payload size remained unchanged, the data-chunk entry remained partial (`Data chunk status` = `11`), and the bitmap states for those 76 sectors became initialized (`01`). Bitmap states beyond the header `sector count` were left unchanged in the observed image (`10`).
 
 ## Bitmap Chunk
 
@@ -185,10 +186,10 @@ Readers should not reject an image solely because the backing ASIF payload size 
 Suggested data chunk state after completing a write operation:
 
 - If some, but not all, sectors in the data chunk are initialized: set `Data chunk status` = `11`, set the physical chunk index to the data chunk, and update the corresponding sector status in the bitmap chunk.
-- If all sectors in the data chunk are initialized: set `Data chunk status` = `01` and set the physical chunk index to the data chunk. The corresponding bitmap range does not need to be updated for sector validity.
+- If all sectors in a full-size data chunk are initialized: set `Data chunk status` = `01` and set the physical chunk index to the data chunk. The corresponding bitmap range does not need to be updated for sector validity.
 - If the data chunk is unmapped/discarded: set `Data chunk status` = `10` and physical chunk index = `0`. Previously referenced physical data may remain present in the file but unreferenced.
 - If only part of a data chunk is unmapped/discarded: set `Data chunk status` = `11`, keep or allocate a physical data chunk and bitmap chunk as needed, and mark the discarded sectors in the bitmap as `10`.
-- Writes to sectors in a partial data chunk should mark the written sectors as `01`. Existing `10` sectors outside the written range should remain `10`. If a later write initializes every sector and changes the data chunk status to `01`, the bitmap range is no longer used for that data chunk.
+- Writes to sectors in a partial data chunk should mark the written sectors as `01`. Existing `10` sectors outside the written range should remain `10`. If a later write initializes every sector of a full-size data chunk and changes the data chunk status to `01`, the bitmap range is no longer used for that data chunk. For a truncated final data chunk, observed Apple behavior keeps the data chunk status partial (`11`) even when every guest-visible sector in that final chunk is initialized.
 
 Writers should preserve bits 61-55 (Reserved) when updating existing entries and set them to zero when creating new entries.
 
@@ -253,10 +254,28 @@ $ diskutil image info test.asif
 
 ## Testing Write
 
+Use only the disposable `test.asif` image created above. This test overwrites the first byte of the attached image.
+
+Attach the image without mounting it:
+
+```sh
+diskutil image attach --noMount test.asif
 ```
-diskutil image attach --noMount  test.asif
-echo -n 1 | dd of=/dev/disk27 bs=1 count=1
-hdiutil eject /dev/disk27
+
+If the attach succeeds, copy the whole-disk device path it reports (`/dev/diskN`). Replace `PASTE_DEVICE_PATH_HERE` below with that exact path. Check that `diskutil info` shows a virtual disk of the expected size. If the attach failed or you’re unsure which device belongs to `test.asif`, stop before writing.
+
+```sh
+device='PASTE_DEVICE_PATH_HERE'
+diskutil info "$device"
+```
+
+Only after verifying the device, write one byte and eject the image using the same path:
+
+```sh
+if [ -b "$device" ]; then
+    printf '1' | dd of="$device" bs=1 count=1
+    diskutil eject "$device"
+fi
 ```
 
 ## References
